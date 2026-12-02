@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -30,9 +31,12 @@ import (
 var _ = Describe("Client", func() {
 	var (
 		logger                        *lagertest.TestLogger
-		k8sClient                     ctrlclient.Client
+		k8sClient                     ctrlclient.WithWatch
 		fakeContainerdClient          *containerdfakes.FakeClient
 		fakeKubeletClient             *kubeletfakes.FakeClient
+		fakePodsClient                *kubeletfakes.FakePodsClient
+		pods                          map[types.UID]*corev1.Pod
+		forceDelete                   bool
 		fakeCmdRunner                 *fake_command_runner.FakeCommandRunner
 		fakeUserLookupper             *usersfakes.FakeUserLookupper
 		sidecarRootfs                 string
@@ -46,8 +50,6 @@ var _ = Describe("Client", func() {
 
 		workloadsNamespace = "cf-workloads"
 
-		failPodCreation bool
-
 		newGardenClient func() (garden.Client, error)
 	)
 
@@ -57,11 +59,32 @@ var _ = Describe("Client", func() {
 		logger = lagertest.NewTestLogger("k8sgarden-test")
 		fakeContainerdClient = &containerdfakes.FakeClient{}
 		fakeKubeletClient = &kubeletfakes.FakeClient{}
+		pods = make(map[types.UID]*corev1.Pod)
+		forceDelete = false
+		fakePodsClient = &kubeletfakes.FakePodsClient{
+			WaitForRunningStub: func(_ context.Context, uid types.UID) (*corev1.Pod, error) {
+				pod := pods[uid].DeepCopy()
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.HostIP = "10.0.0.1"
+				pod.Status.PodIP = "10.244.0.1"
+				for _, container := range pod.Spec.Containers {
+					pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+						Name:        container.Name,
+						ContainerID: "containerd://" + container.Name,
+						State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					})
+				}
+				return pod, nil
+			},
+			WaitForDeletionStub: func(_ context.Context, uid types.UID) error {
+				Expect(pods).NotTo(HaveKey(uid))
+				return nil
+			},
+		}
 		fakeCmdRunner = fake_command_runner.New()
 		fakeUserLookupper = &usersfakes.FakeUserLookupper{}
 		sidecarRootfs = "sidecar-rootfs"
 		trustedSystemCertificatesPath = filepath.Join(tempDir, "trusted-certs")
-		failPodCreation = false
 
 		Expect(os.MkdirAll(filepath.Join(tempDir, "instance-identity"), 0755)).To(Succeed())
 		Expect(os.MkdirAll(filepath.Join(tempDir, "container-proxy"), 0755)).To(Succeed())
@@ -92,34 +115,44 @@ var _ = Describe("Client", func() {
 			WithScheme(scheme).
 			WithInterceptorFuncs(interceptor.Funcs{
 				Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-					if pod, ok := obj.(*corev1.Pod); ok {
-						if pod.Status.Phase != corev1.PodRunning {
-							if failPodCreation {
-								return errors.New("simulated pod creation failure")
-							}
-
-							pod.Status.Phase = corev1.PodRunning
-							pod.Status.ContainerStatuses = make([]corev1.ContainerStatus, 0, len(pod.Spec.Containers))
-							for _, container := range pod.Spec.Containers {
-								pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
-									Name:        container.Name,
-									ContainerID: "containerd://" + container.Name,
-									State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
-								})
-							}
-						}
+					obj.SetUID(types.UID(obj.GetName() + "-uid"))
+					if err := c.Create(ctx, obj, opts...); err != nil {
+						return err
 					}
-
-					return c.Create(context.Background(), obj)
+					pods[obj.GetUID()] = obj.(*corev1.Pod).DeepCopy()
+					return nil
+				},
+				Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+					options := (&ctrlclient.DeleteOptions{}).ApplyOptions(opts)
+					forceDelete = options.GracePeriodSeconds != nil && *options.GracePeriodSeconds == 0
+					if err := c.Delete(ctx, obj, opts...); err != nil {
+						return err
+					}
+					delete(pods, obj.GetUID())
+					return nil
 				},
 			}).
 			WithObjects(testNode).
 			Build()
 
 		newGardenClient = func() (garden.Client, error) {
+			apiClient := interceptor.NewClient(k8sClient, interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						return errors.New("unexpected API Pod GET")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok {
+						return errors.New("unexpected API Pod LIST")
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
 			return k8sgarden.NewClient(
 				logger,
-				k8sClient,
+				apiClient,
 				k8sgarden.Config{
 					NodeName:                      "test-node",
 					WorkloadsNamespace:            workloadsNamespace,
@@ -130,6 +163,7 @@ var _ = Describe("Client", func() {
 				},
 				k8sgarden.WithContainerdClient(fakeContainerdClient),
 				k8sgarden.WithKubeletClient(fakeKubeletClient),
+				k8sgarden.WithPodsClient(fakePodsClient),
 				k8sgarden.WithCommandRunner(fakeCmdRunner),
 				k8sgarden.WithUserLookupper(fakeUserLookupper),
 			)
@@ -162,6 +196,7 @@ var _ = Describe("Client", func() {
 					k8sClient,
 					k8sgarden.Config{NodeName: "test-node", WorkloadsNamespace: workloadsNamespace},
 					k8sgarden.WithKubeletClient(fakeKubeletClient),
+					k8sgarden.WithPodsClient(fakePodsClient),
 				)
 
 				Expect(err).To(HaveOccurred())
@@ -176,9 +211,25 @@ var _ = Describe("Client", func() {
 					k8sClient,
 					k8sgarden.Config{NodeName: "test-node", WorkloadsNamespace: workloadsNamespace},
 					k8sgarden.WithContainerdClient(fakeContainerdClient),
+					k8sgarden.WithPodsClient(fakePodsClient),
 				)
 
 				Expect(err).To(HaveOccurred())
+				Expect(gardenClient).To(BeNil())
+			})
+		})
+
+		Context("when the Pods client is not provided", func() {
+			It("fails to create client", func() {
+				gardenClient, err = k8sgarden.NewClient(
+					logger,
+					k8sClient,
+					k8sgarden.Config{NodeName: "test-node", WorkloadsNamespace: workloadsNamespace},
+					k8sgarden.WithContainerdClient(fakeContainerdClient),
+					k8sgarden.WithKubeletClient(fakeKubeletClient),
+				)
+
+				Expect(err).To(MatchError("kubelet Pods client is required, use WithPodsClient"))
 				Expect(gardenClient).To(BeNil())
 			})
 		})
@@ -260,6 +311,7 @@ var _ = Describe("Client", func() {
 					Name:      "orphaned-pod-1",
 					Namespace: "cf-workloads",
 					Labels: map[string]string{
+						k8sgarden.AppGUIDLabelKey:   "app",
 						k8sgarden.OwnerNameLabelKey: "executor",
 					},
 					Spec: corev1.PodSpec{
@@ -268,7 +320,7 @@ var _ = Describe("Client", func() {
 						},
 					},
 				}
-				Expect(k8sClient.Create(context.Background(), orphanedPod)).To(Succeed())
+				fakePodsClient.ListReturns([]corev1.Pod{*orphanedPod}, nil)
 
 				gardenClient, err = newGardenClient()
 
@@ -546,60 +598,6 @@ var _ = Describe("Client", func() {
 			Expect(hasEphemeral).To(BeFalse())
 		})
 
-		It("fails fast when a container terminates before the pod is running", func() {
-			k8sClient = fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(testNode).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-						if pod, ok := obj.(*corev1.Pod); ok {
-							pod.Status.Phase = corev1.PodPending
-							pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-								Name:  "app",
-								State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "StartError", Message: "exec failed"}},
-							}}
-						}
-						return c.Create(ctx, obj)
-					},
-				}).Build()
-			gardenClient, err = newGardenClient()
-			Expect(err).NotTo(HaveOccurred())
-
-			_, createErr := gardenClient.Create(garden.ContainerSpec{
-				Handle: "test-container-terminated",
-				Limits: garden.Limits{Memory: garden.MemoryLimits{LimitInBytes: 256 * 1024 * 1024}},
-				Image:  garden.ImageRef{URI: "cflinuxfs4"},
-			})
-			Expect(createErr).To(MatchError(ContainSubstring("container app terminated before running")))
-			Expect(createErr).To(MatchError(ContainSubstring("StartError")))
-		})
-
-		It("fails fast when the pod reaches a terminal phase before running", func() {
-			k8sClient = fake.NewClientBuilder().
-				WithScheme(scheme).
-				WithObjects(testNode).
-				WithInterceptorFuncs(interceptor.Funcs{
-					Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-						if pod, ok := obj.(*corev1.Pod); ok {
-							pod.Status.Phase = corev1.PodFailed
-							pod.Status.Reason = "Evicted"
-							pod.Status.Message = "node out of disk"
-						}
-						return c.Create(ctx, obj)
-					},
-				}).Build()
-			gardenClient, err = newGardenClient()
-			Expect(err).NotTo(HaveOccurred())
-
-			_, createErr := gardenClient.Create(garden.ContainerSpec{
-				Handle: "test-container-failed",
-				Limits: garden.Limits{Memory: garden.MemoryLimits{LimitInBytes: 256 * 1024 * 1024}},
-				Image:  garden.ImageRef{URI: "cflinuxfs4"},
-			})
-			Expect(createErr).To(MatchError(ContainSubstring("reached phase Failed before running")))
-			Expect(createErr).To(MatchError(ContainSubstring("Evicted")))
-		})
-
 		It("returns error when creating a container with an existing name", func() {
 			spec := garden.ContainerSpec{
 				Handle: "test-container-2",
@@ -787,6 +785,71 @@ var _ = Describe("Client", func() {
 					Expect(pod.Spec.HostUsers).To(PointTo(BeTrue()))
 				})
 			})
+		})
+	})
+
+	Describe("with kubelet Pod events", func() {
+		It("creates, inspects and destroys without API Pod reads", func() {
+			container, err := gardenClient.Create(garden.ContainerSpec{Handle: "local", Image: garden.ImageRef{URI: "cflinuxfs4"}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(container.Handle()).To(Equal("local"))
+			info, err := container.Info()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(info.HostIP).To(Equal("10.0.0.1"))
+			Expect(info.ContainerIP).To(Equal("10.244.0.1"))
+			Expect(gardenClient.Destroy("local")).To(Succeed())
+			Expect(forceDelete).To(BeFalse())
+			_, err = gardenClient.Lookup("local")
+			Expect(err).To(MatchError(garden.ContainerNotFoundError{Handle: "local"}))
+		})
+
+		It("force deletes the created Pod and waits for local deletion when startup fails", func() {
+			fakePodsClient.WaitForRunningReturns(nil, context.DeadlineExceeded)
+			_, err := gardenClient.Create(garden.ContainerSpec{Handle: "local", Image: garden.ImageRef{URI: "cflinuxfs4"}})
+			Expect(err).To(MatchError("waiting for pod local to run: context deadline exceeded"))
+			Expect(errors.Is(err, context.DeadlineExceeded)).To(BeTrue())
+			Expect(forceDelete).To(BeTrue())
+			Expect(pods).To(BeEmpty())
+			Expect(fakePodsClient.WaitForDeletionCallCount()).To(Equal(1))
+			_, uid := fakePodsClient.WaitForDeletionArgsForCall(0)
+			Expect(uid).To(Equal(types.UID("local-uid")))
+		})
+
+		It("retains the container when local termination is not confirmed", func() {
+			container, err := gardenClient.Create(garden.ContainerSpec{Handle: "local", Image: garden.ImageRef{URI: "cflinuxfs4"}})
+			Expect(err).NotTo(HaveOccurred())
+			fakePodsClient.WaitForDeletionReturns(context.DeadlineExceeded)
+			Expect(gardenClient.Destroy("local")).To(MatchError(ContainSubstring(context.DeadlineExceeded.Error())))
+			found, err := gardenClient.Lookup("local")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found).To(Equal(container))
+		})
+
+		It("restores only CF Pods from the configured namespace", func() {
+			owned := corev1.Pod{
+				UID: "owned", Name: "owned", Namespace: workloadsNamespace,
+				Labels: map[string]string{k8sgarden.AppGUIDLabelKey: "app", k8sgarden.OwnerNameLabelKey: "executor"},
+			}
+			otherNamespace := owned.DeepCopy()
+			otherNamespace.UID, otherNamespace.Name, otherNamespace.Namespace = "other-namespace", "other-namespace", "other-namespace"
+			unlabelled := owned.DeepCopy()
+			unlabelled.UID, unlabelled.Name, unlabelled.Labels = "unlabelled", "unlabelled", nil
+			fakePodsClient.ListReturns([]corev1.Pod{owned, *otherNamespace, *unlabelled}, nil)
+			gardenClient, err = newGardenClient()
+			Expect(err).NotTo(HaveOccurred())
+			containers, err := gardenClient.Containers(garden.Properties{
+				k8sgarden.ContainerStateProperty: "all",
+				k8sgarden.ContainerOwnerProperty: "executor",
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(containers).To(HaveLen(1))
+			Expect(containers[0].Handle()).To(Equal("owned"))
+		})
+
+		It("returns the error when local inventory is unavailable", func() {
+			fakePodsClient.ListReturns(nil, context.DeadlineExceeded)
+			_, err = newGardenClient()
+			Expect(err).To(MatchError(ContainSubstring("failed to list existing pods")))
 		})
 	})
 
