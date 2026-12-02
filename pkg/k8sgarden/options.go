@@ -26,6 +26,10 @@ func WithKubeletClient(k kubelet.Client) Option {
 	return func(cl *client) { cl.kubeletClient = k }
 }
 
+func WithPodsClient(p kubelet.PodsClient) Option {
+	return func(cl *client) { cl.podsClient = p }
+}
+
 func WithCommandRunner(r commandrunner.CommandRunner) Option {
 	return func(cl *client) { cl.cmdRunner = r }
 }

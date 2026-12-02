@@ -18,7 +18,6 @@ import (
 	"code.cloudfoundry.org/lager/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -34,7 +33,6 @@ const (
 	sidecarContainerName = "sidecar"
 
 	apiOperationTimeout = 10 * time.Second
-	podPollInterval     = 500 * time.Millisecond
 	podRunningTimeout   = 2 * time.Minute
 
 	ContainerStateProperty = "garden.state"
@@ -61,6 +59,7 @@ func randSeq(n int) string {
 type client struct {
 	k8sclient            ctrlclient.Client
 	kubeletClient        kubelet.Client
+	podsClient           kubelet.PodsClient
 	containerdClient     containerd.Client
 	logger               lager.Logger
 	node                 *corev1.Node
@@ -103,6 +102,9 @@ func NewClient(logger lager.Logger, k8sclient ctrlclient.Client, cfg Config, opt
 	if c.kubeletClient == nil {
 		return nil, errors.New("kubelet client is required, use WithKubeletClient")
 	}
+	if c.podsClient == nil {
+		return nil, errors.New("kubelet Pods client is required, use WithPodsClient")
+	}
 
 	if c.cmdRunner == nil {
 		c.cmdRunner = linux_command_runner.New()
@@ -124,12 +126,9 @@ func NewClient(logger lager.Logger, k8sclient ctrlclient.Client, cfg Config, opt
 	c.nodeCPU, _ = node.Status.Capacity.Cpu().AsInt64()
 	c.nodeMemoryInB, _ = node.Status.Capacity.Memory().AsInt64()
 
-	containerMap, propertyManager, err := containerRestoreInfo(logger, k8sclient, c.containerdClient, cfg.WorkloadsNamespace, c.sandboxPath, c.userLookupper)
-	if err != nil {
+	if err := c.restoreContainers(); err != nil {
 		return nil, err
 	}
-	c.containers = containerMap
-	c.propertyManager = propertyManager
 
 	return c, nil
 }
@@ -239,7 +238,7 @@ func (c *client) Create(spec garden.ContainerSpec) (garden.Container, error) {
 		}
 
 		if podCreated {
-			_ = deletePod(c.logger, pod, c.k8sclient, true)
+			_ = c.deletePod(pod, true)
 		}
 
 		for _, port := range reservedPorts {
@@ -428,40 +427,21 @@ func (c *client) Create(spec garden.ContainerSpec) (garden.Container, error) {
 	}
 	podCreated = true
 
-	// wait until the pod is running
-	waitErr := wait.PollUntilContextTimeout(context.Background(), podPollInterval, podRunningTimeout, true, func(ctx context.Context) (bool, error) {
-		if err := c.k8sclient.Get(ctx, ctrlclient.ObjectKeyFromObject(pod), pod); ctrlclient.IgnoreNotFound(err) != nil {
-			return false, fmt.Errorf("failed to get pod after creation: %w", err)
-		}
-
-		for _, status := range pod.Status.ContainerStatuses {
-			if terminated := status.State.Terminated; terminated != nil {
-				return false, fmt.Errorf("pod %s container %s terminated before running: %s: %s", pod.Name, status.Name, terminated.Reason, terminated.Message)
-			}
-		}
-
-		switch pod.Status.Phase {
-		case corev1.PodRunning:
-			return true, nil
-		case corev1.PodFailed, corev1.PodSucceeded:
-			return false, fmt.Errorf("pod %s reached phase %s before running: %s: %s", pod.Name, pod.Status.Phase, pod.Status.Reason, pod.Status.Message)
-		default:
-			c.logger.Info("waiting-for-pod-to-be-running", lager.Data{"pod-name": spec.Handle, "current-phase": pod.Status.Phase})
-			return false, nil
-		}
-	})
-	if waitErr != nil {
-		return nil, waitErr
+	ctx, cancel := context.WithTimeout(context.Background(), podRunningTimeout)
+	defer cancel()
+	runningPod, err := c.podsClient.WaitForRunning(ctx, pod.UID)
+	if err != nil {
+		return nil, fmt.Errorf("waiting for pod %s to run: %w", spec.Handle, err)
 	}
 
-	runningContainers, err := c.containerdClient.LoadContainers(context.Background(), pod.Status.ContainerStatuses)
+	runningContainers, err := c.containerdClient.LoadContainers(context.Background(), runningPod.Status.ContainerStatuses)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load containerD container: %w", err)
 	}
 
 	container := NewContainer(
 		c.logger.Session(fmt.Sprintf("container-%s", spec.Handle)),
-		pod,
+		runningPod,
 		append(dockerEnv, spec.Env...),
 		cpuAssignment,
 		c.userLookupper,
@@ -487,7 +467,7 @@ func (c *client) Destroy(handle string) error {
 		return err
 	}
 
-	if err := deletePod(c.logger, container.pod, c.k8sclient, false); err != nil {
+	if err := c.deletePod(container.pod, false); err != nil {
 		return fmt.Errorf("failed to delete pod: %w", err)
 	}
 	container.destroyed.Store(true)
@@ -522,7 +502,7 @@ func (c *client) BulkInfo(handles []string) (map[string]garden.ContainerInfoEntr
 	return nil, ErrNotSupported
 }
 
-func deletePod(logger lager.Logger, pod *corev1.Pod, clnt ctrlclient.Client, force bool) error {
+func (c *client) deletePod(pod *corev1.Pod, force bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), apiOperationTimeout)
 	defer cancel()
 
@@ -531,29 +511,16 @@ func deletePod(logger lager.Logger, pod *corev1.Pod, clnt ctrlclient.Client, for
 		deleteOptions.GracePeriodSeconds = ptr.To[int64](0)
 	}
 
-	if err := clnt.Delete(ctx, pod, deleteOptions); err != nil {
+	if err := c.k8sclient.Delete(ctx, pod, deleteOptions); err != nil {
 		if ctrlclient.IgnoreNotFound(err) == nil {
 			return nil
 		}
 
-		logger.Error("failed-to-delete-pod", err)
+		c.logger.Error("failed-to-delete-pod", err)
 		return err
 	}
 
-	return wait.PollUntilContextTimeout(ctx, podPollInterval, apiOperationTimeout, true, func(ctx context.Context) (bool, error) {
-		var p corev1.Pod
-		if err := clnt.Get(ctx, ctrlclient.ObjectKeyFromObject(pod), &p); err != nil {
-			if ctrlclient.IgnoreNotFound(err) == nil {
-				return true, nil
-			}
-
-			logger.Error("failed-to-get-pod", err)
-			return false, err
-		}
-
-		logger.Info("waiting-for-pod-deletion", lager.Data{"pod-name": pod.Name})
-		return false, nil
-	})
+	return c.podsClient.WaitForDeletion(ctx, pod.UID)
 }
 
 func byteToQuantity(b int64, f resource.Format) resource.Quantity {
@@ -596,40 +563,45 @@ func podLabels(properties garden.Properties) map[string]string {
 	return labels
 }
 
-func containerRestoreInfo(logger lager.Logger, client ctrlclient.Client, containerdClient containerd.Client, workloadsNamespace, sandboxPath string, userLookupper users.UserLookupper) (*containerMap, *properties.Manager, error) {
-	podList := &corev1.PodList{}
-	if err := client.List(context.Background(), podList, ctrlclient.InNamespace(workloadsNamespace)); err != nil {
-		return nil, nil, fmt.Errorf("failed to list existing pods: %w", err)
+func (c *client) restoreContainers() error {
+	ctx, cancel := context.WithTimeout(context.Background(), apiOperationTimeout)
+	defer cancel()
+	pods, err := c.podsClient.List(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list existing pods: %w", err)
 	}
 
-	containerMap := newContainerMap()
-	propertyManager := properties.NewManager()
+	c.containers = newContainerMap()
+	c.propertyManager = properties.NewManager()
 
-	for _, pod := range podList.Items {
-		propertyManager.Set(pod.Name, ContainerOwnerProperty, pod.Labels[OwnerNameLabelKey])
+	for _, pod := range pods {
+		if _, owned := pod.Labels[AppGUIDLabelKey]; !owned || pod.Namespace != c.workloadsNamespace {
+			continue
+		}
+		c.propertyManager.Set(pod.Name, ContainerOwnerProperty, pod.Labels[OwnerNameLabelKey])
 
-		runningContainers, err := containerdClient.LoadContainers(context.Background(), pod.Status.ContainerStatuses)
+		runningContainers, err := c.containerdClient.LoadContainers(context.Background(), pod.Status.ContainerStatuses)
 		if err != nil {
-			logger.Session("restore").Error("failed-to-load-containerd-containers", err, lager.Data{"pod": pod.Name})
+			c.logger.Session("restore").Error("failed-to-load-containerd-containers", err, lager.Data{"pod": pod.Name})
 			runningContainers = nil
 		}
 
 		container := NewContainer(
-			logger.Session(fmt.Sprintf("container-%s", pod.Name)),
+			c.logger.Session(fmt.Sprintf("container-%s", pod.Name)),
 			&pod,
 			[]string{},
 			0,
-			userLookupper,
-			propertyManager,
+			c.userLookupper,
+			c.propertyManager,
 			0,
 			runningContainers,
-			sandboxPath,
-			containerdClient,
+			c.sandboxPath,
+			c.containerdClient,
 		)
-		if err := containerMap.Add(pod.Name, container); err != nil {
-			return nil, nil, fmt.Errorf("failed to add container to map: %w", err)
+		if err := c.containers.Add(pod.Name, container); err != nil {
+			return fmt.Errorf("failed to add container to map: %w", err)
 		}
 	}
 
-	return containerMap, propertyManager, nil
+	return nil
 }
