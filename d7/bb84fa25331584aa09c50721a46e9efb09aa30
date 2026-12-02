@@ -1,0 +1,1 @@
+{"go-coverage-action-fmt":1,"coverage_pct":83.62760834670947,"pkg_stats":{"code.cloudfoundry.org/k8s-garden-client/pkg/log":[100],"code.cloudfoundry.org/k8s-garden-client/pkg/k8sgarden":[81.61925601750546],"code.cloudfoundry.org/k8s-garden-client/pkg/kubelet":[88.1578947368421]},"skipped_count":7}
