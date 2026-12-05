@@ -6,7 +6,7 @@ tool github.com/maxbrunsfeld/counterfeiter/v6
 
 require (
 	code.cloudfoundry.org/commandrunner v0.87.0
-	code.cloudfoundry.org/garden v0.13.0
+	code.cloudfoundry.org/garden v0.14.0
 	code.cloudfoundry.org/guardian v0.0.0-20261112182409-8f091f562848
 	code.cloudfoundry.org/lager/v3 v3.97.0
 	github.com/containerd/containerd/api v1.12.0
@@ -18,7 +18,7 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/google/uuid v1.6.0
 	github.com/jarcoal/httpmock v1.4.2
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
